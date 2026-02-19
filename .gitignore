@@ -164,3 +164,5 @@ cython_debug/
 secrets.toml
 
 downloader_settings.json
+cookies.txt
+start_video_downloader — ярлык.lnk

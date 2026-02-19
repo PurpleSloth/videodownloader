@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+"""
+Simple YouTube downloader web app (Streamlit + yt-dlp).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import time
+from pathlib import Path
+
+import streamlit as st
+import yt_dlp
+from dotenv import load_dotenv
+from yt_dlp.utils import DownloadCancelled
+
+
+DEFAULT_DOWNLOAD_DIR = str(Path.home() / "Downloads" / "YouTube")
+DEFAULT_COOKIES_FILE = str(Path("cookies.txt").resolve())
+SETTINGS_FILE = Path("downloader_settings.json")
+
+
+class YdlLogger:
+    """Collect yt-dlp log messages for Streamlit output."""
+
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+
+    def debug(self, msg: str) -> None:
+        if msg and not msg.startswith("[debug] "):
+            self.messages.append(msg)
+
+    def info(self, msg: str) -> None:
+        if msg:
+            self.messages.append(msg)
+
+    def warning(self, msg: str) -> None:
+        self.messages.append(f"WARNING: {msg}")
+
+    def error(self, msg: str) -> None:
+        self.messages.append(f"ERROR: {msg}")
+
+
+def detect_ffmpeg_location() -> str | None:
+    """Return ffmpeg location accepted by yt-dlp, if available."""
+    env_path = os.getenv("FFMPEG_PATH", "").strip()
+    if env_path:
+        env_candidate = Path(env_path)
+        if env_candidate.is_file():
+            return str(env_candidate.parent)
+        if env_candidate.is_dir():
+            exe_in_dir = env_candidate / "ffmpeg.exe"
+            if exe_in_dir.is_file():
+                return str(env_candidate)
+
+    ffmpeg_path = shutil.which("ffmpeg") or shutil.which("ffmpeg.exe")
+    if ffmpeg_path and Path(ffmpeg_path).is_file():
+        return str(Path(ffmpeg_path).parent)
+
+    candidates = [
+        Path(r"C:\ffmpeg\bin\ffmpeg.exe"),
+        Path(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"),
+        Path(r"C:\Program Files (x86)\ffmpeg\bin\ffmpeg.exe"),
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate.parent)
+
+    return None
+
+
+def format_bytes(num_bytes: float | int | None) -> str:
+    if not num_bytes:
+        return "0 B"
+    value = float(num_bytes)
+    units = ["B", "KB", "MB", "GB", "TB"]
+    idx = 0
+    while value >= 1024 and idx < len(units) - 1:
+        value /= 1024.0
+        idx += 1
+    return f"{value:.1f} {units[idx]}"
+
+
+def detect_js_runtimes() -> dict | None:
+    """Detect available JS runtimes for yt-dlp challenge solving."""
+    runtime_bins = {
+        "node": ["node", "node.exe"],
+        "deno": ["deno", "deno.exe"],
+        "bun": ["bun", "bun.exe"],
+        "quickjs": ["qjs", "qjs.exe", "quickjs", "quickjs.exe"],
+    }
+    runtimes: dict[str, dict[str, str]] = {}
+    for runtime, candidates in runtime_bins.items():
+        for candidate in candidates:
+            runtime_path = shutil.which(candidate)
+            if runtime_path:
+                runtimes[runtime] = {"path": runtime_path}
+                break
+    return runtimes or None
+
+
+def build_video_format_selector(quality: str) -> str:
+    if quality == "best":
+        return "bestvideo+bestaudio/best/bv*+ba/b"
+
+    height = quality.replace("p", "")
+    return (
+        f"bv*[height<={height}]+ba/"
+        f"b[height<={height}]/"
+        f"bv*[height>={height}]+ba/"
+        f"b[height>={height}]/"
+        "bv*+ba/b"
+    )
+
+
+def get_available_video_heights(url: str, cookies_file: str) -> list[int]:
+    """Fetch available video heights for a URL."""
+    info_opts: dict = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+        "ignore_no_formats_error": True,
+        "socket_timeout": 30,
+        "remote_components": ["ejs:npm", "ejs:github"],
+    }
+    if cookies_file:
+        info_opts["cookiefile"] = cookies_file
+    js_runtimes = detect_js_runtimes()
+    if js_runtimes:
+        info_opts["js_runtimes"] = js_runtimes
+
+    with yt_dlp.YoutubeDL(info_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+
+    formats = info.get("formats") or []
+    heights = {
+        int(fmt.get("height"))
+        for fmt in formats
+        if fmt.get("height") and fmt.get("vcodec") not in (None, "none")
+    }
+    return sorted(heights, reverse=True)
+
+
+def find_closest_quality(requested_quality: str, available_heights: list[int]) -> str | None:
+    """Return closest quality label like '720p' for requested '1080p'."""
+    if requested_quality == "best" or not requested_quality.endswith("p") or not available_heights:
+        return None
+    requested_height = int(requested_quality.replace("p", ""))
+    closest_height = min(available_heights, key=lambda x: abs(x - requested_height))
+    return f"{closest_height}p"
+
+
+def fetch_video_format_choices(url: str, cookies_file: str) -> tuple[list[dict], dict]:
+    """Return selectable real video format choices from yt-dlp metadata."""
+    js_runtimes = detect_js_runtimes()
+    base_opts: dict = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+        "ignore_no_formats_error": True,
+        "socket_timeout": 30,
+        "remote_components": ["ejs:npm", "ejs:github"],
+    }
+    if cookies_file:
+        base_opts["cookiefile"] = cookies_file
+    if js_runtimes:
+        base_opts["js_runtimes"] = js_runtimes
+
+    # Несколько профилей извлечения: у YouTube иногда часть клиентов отдает пустой список.
+    profiles = [
+        {},  # documented default behavior first
+        {"extractor_args": {"youtube": {"player_client": ["android", "ios", "tv", "web"]}}},
+        {"extractor_args": {"youtube": {"player_client": ["android", "ios", "mweb", "tv"]}}},
+    ]
+
+    formats: list[dict] = []
+    last_info: dict = {}
+    for profile in profiles:
+        info_opts = {**base_opts, **profile}
+        with yt_dlp.YoutubeDL(info_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        last_info = info or {}
+        formats = last_info.get("formats") or []
+        if formats:
+            break
+
+    choices: list[dict] = []
+    seen_selectors: set[str] = set()
+
+    for fmt in formats:
+        vcodec = fmt.get("vcodec", "none")
+        if vcodec in (None, "none"):
+            continue
+
+        fmt_id = str(fmt.get("format_id", ""))
+        if not fmt_id:
+            continue
+        height = fmt.get("height") or 0
+        ext = fmt.get("ext") or "unknown"
+        fps = fmt.get("fps") or 0
+        acodec = fmt.get("acodec", "none")
+        filesize = fmt.get("filesize") or fmt.get("filesize_approx") or 0
+        size_mb = f"{filesize / 1024 / 1024:.1f}MB" if filesize else "size?"
+
+        if acodec and acodec != "none":
+            selector = f"{fmt_id}/best"
+            label = f"{height}p | {ext} | video+audio | id={fmt_id} | {size_mb}"
+        else:
+            selector = f"{fmt_id}+bestaudio/best"
+            label = f"{height}p | {ext} | video-only + bestaudio | id={fmt_id} | {size_mb}"
+
+        if selector in seen_selectors:
+            continue
+        seen_selectors.add(selector)
+
+        choices.append(
+            {
+                "label": label,
+                "selector": selector,
+                "height": int(height) if height else 0,
+                "fps": int(fps) if fps else 0,
+                "has_audio": bool(acodec and acodec != "none"),
+            }
+        )
+
+    choices.sort(key=lambda x: (x["height"], x["fps"], int(x["has_audio"])), reverse=True)
+    total_formats = len(formats)
+    video_formats = sum(1 for fmt in formats if fmt.get("vcodec") not in (None, "none"))
+    audio_formats = sum(1 for fmt in formats if fmt.get("acodec") not in (None, "none"))
+    image_like = sum(
+        1
+        for fmt in formats
+        if fmt.get("vcodec") in (None, "none") and fmt.get("acodec") in (None, "none")
+    )
+    stats = {
+        "total": total_formats,
+        "video": video_formats,
+        "audio": audio_formats,
+        "image_like": image_like,
+        "title": last_info.get("title", ""),
+    }
+    return choices[:80], stats
+
+
+def create_ydl_options(
+    output_dir: str,
+    mode: str,
+    quality: str,
+    audio_bitrate: str,
+    cookies_file: str,
+    logger: YdlLogger,
+    selected_format_selector: str | None = None,
+    relaxed: bool = False,
+    progress_hook=None,
+    postprocessor_hook=None,
+):
+    ydl_opts = {
+        "outtmpl": str(Path(output_dir) / "%(title)s.%(ext)s"),
+        "noplaylist": True,
+        "retries": 3,
+        "fragment_retries": 3,
+        "socket_timeout": 30,
+        "logger": logger,
+        "merge_output_format": "mp4",
+        "remote_components": ["ejs:npm", "ejs:github"],
+    }
+
+    ffmpeg_location = detect_ffmpeg_location()
+    if ffmpeg_location:
+        ydl_opts["ffmpeg_location"] = ffmpeg_location
+    else:
+        logger.warning("FFmpeg not found in PATH. Merging/conversion may fail.")
+
+    if cookies_file:
+        ydl_opts["cookiefile"] = cookies_file
+
+    js_runtimes = detect_js_runtimes()
+    if js_runtimes:
+        ydl_opts["js_runtimes"] = js_runtimes
+        logger.info(f"Using JS runtimes: {', '.join(js_runtimes.keys())}")
+    else:
+        logger.warning("No JS runtime found (node/deno/bun/qjs). YouTube may expose fewer formats.")
+
+    if relaxed:
+        # Retry profile: request broader YouTube clients and use permissive format fallback
+        ydl_opts["extractor_args"] = {"youtube": {"player_client": ["android", "ios", "tv"]}}
+
+    if mode == "audio":
+        ydl_opts["format"] = "bestaudio/best"
+        ydl_opts["postprocessors"] = [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": audio_bitrate,
+            }
+        ]
+    else:
+        if selected_format_selector:
+            ydl_opts["format"] = selected_format_selector
+        else:
+            ydl_opts["format"] = "best/bv*+ba/b" if relaxed else build_video_format_selector(quality)
+
+    if progress_hook is not None:
+        ydl_opts["progress_hooks"] = [progress_hook]
+    if postprocessor_hook is not None:
+        ydl_opts["postprocessor_hooks"] = [postprocessor_hook]
+
+    return ydl_opts
+
+
+def read_cookies_text(path: str) -> str:
+    cookies_path = Path(path)
+    if not cookies_path.exists():
+        return ""
+    try:
+        return cookies_path.read_text(encoding="utf-8")
+    except Exception:
+        return ""
+
+
+def looks_like_netscape_cookies(text: str) -> bool:
+    rows = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+    if not rows:
+        return False
+    return any(len(row.split("\t")) >= 7 for row in rows)
+
+
+def load_settings() -> dict:
+    if not SETTINGS_FILE.exists():
+        return {}
+    try:
+        return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_settings(settings: dict) -> None:
+    SETTINGS_FILE.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def main() -> None:
+    load_dotenv()
+
+    if "_settings_initialized" not in st.session_state:
+        loaded = load_settings()
+        st.session_state["cookies_file"] = loaded.get(
+            "cookies_file",
+            os.getenv("YTDLP_COOKIES_FILE", "").strip() or DEFAULT_COOKIES_FILE,
+        )
+        st.session_state["cookies_text"] = loaded.get(
+            "cookies_text",
+            read_cookies_text(st.session_state["cookies_file"]),
+        )
+        st.session_state["url"] = loaded.get("url", "")
+        st.session_state["mode"] = loaded.get("mode", "video")
+        st.session_state["output_dir"] = loaded.get("output_dir", DEFAULT_DOWNLOAD_DIR)
+        st.session_state["quality"] = loaded.get("quality", "720p")
+        st.session_state["audio_bitrate"] = loaded.get("audio_bitrate", "192")
+        st.session_state["video_format_options"] = loaded.get("video_format_options", [])
+        st.session_state["video_format_selected"] = loaded.get("video_format_selected", "")
+        st.session_state["video_formats_url"] = loaded.get("video_formats_url", "")
+        st.session_state["_settings_initialized"] = True
+
+    st.set_page_config(page_title="YouTube Downloader", page_icon="🎬", layout="centered")
+    st.title("🎬 YouTube Downloader")
+    st.caption("Скачивание видео/аудио через yt-dlp в пару кликов")
+
+    with st.sidebar:
+        st.subheader("Дополнительно")
+        cookies_file = st.text_input(
+            "Cookies file (опционально)",
+            key="cookies_file",
+            placeholder="C:\\path\\to\\cookies.txt",
+        ).strip()
+
+        cookies_text = st.text_area(
+            "Cookies text (Netscape)",
+            key="cookies_text",
+            height=180,
+            placeholder="# Netscape HTTP Cookie File ...",
+            help="Вставьте cookies в формате Netscape, затем нажмите 'Сохранить cookies'.",
+        )
+
+        save_cookies_btn = st.button("💾 Сохранить cookies", use_container_width=True)
+
+        if save_cookies_btn:
+            cookies_text_clean = cookies_text.strip()
+            if not cookies_text_clean:
+                st.warning("Поле cookies пустое.")
+            elif not looks_like_netscape_cookies(cookies_text_clean):
+                st.error("Похоже, cookies не в формате Netscape (ожидаются TAB-разделенные строки).")
+            else:
+                cookies_path = Path(cookies_file)
+                cookies_path.parent.mkdir(parents=True, exist_ok=True)
+                cookies_path.write_text(cookies_text_clean + "\n", encoding="utf-8")
+                st.success(f"Cookies сохранены: {cookies_path}")
+
+    url = st.text_input("Ссылка на видео", key="url", placeholder="https://www.youtube.com/watch?v=...")
+
+    col1, col2 = st.columns(2)
+    with col1:
+        mode = st.radio("Режим", options=["video", "audio"], key="mode", horizontal=True)
+    with col2:
+        output_dir = st.text_input("Папка загрузки", key="output_dir")
+
+    quality = st.session_state.get("quality", "720p")
+    audio_bitrate = st.session_state.get("audio_bitrate", "192")
+    selected_format_selector = ""
+    if mode == "video":
+        if st.button("📋 Получить реальные форматы", use_container_width=True):
+            if not url.startswith(("http://", "https://")):
+                st.error("Сначала укажите корректный URL.")
+            else:
+                try:
+                    format_choices, format_stats = fetch_video_format_choices(url, cookies_file)
+                    if not format_choices:
+                        st.error(
+                            "Видео форматы не найдены. "
+                            f"(total={format_stats['total']}, video={format_stats['video']}, "
+                            f"audio={format_stats['audio']}, image_like={format_stats['image_like']})"
+                        )
+                        st.info(
+                            "Обычно это YouTube challenge/cookies issue. "
+                            "Проверьте актуальность cookies и наличие JS runtime (node/deno)."
+                        )
+                    st.session_state["video_format_options"] = format_choices
+                    st.session_state["video_formats_url"] = url
+                    if format_choices:
+                        st.session_state["video_format_selected"] = format_choices[0]["label"]
+                except Exception as fmt_exc:
+                    st.error(f"Не удалось получить форматы: {fmt_exc}")
+
+        format_options = st.session_state.get("video_format_options", [])
+        if st.session_state.get("video_formats_url") != url:
+            format_options = []
+            st.session_state["video_format_options"] = []
+            st.session_state["video_format_selected"] = ""
+            st.session_state["video_formats_url"] = url
+
+        if format_options:
+            selected_label = st.selectbox(
+                "Реальные форматы видео",
+                options=[item["label"] for item in format_options],
+                key="video_format_selected",
+            )
+            selected_format = next((item for item in format_options if item["label"] == selected_label), None)
+            selected_format_selector = selected_format["selector"] if selected_format else ""
+        else:
+            st.info("Нажмите 'Получить реальные форматы', затем выберите нужный.")
+    else:
+        bitrate_options = ["96", "128", "192", "256", "320"]
+        if audio_bitrate not in bitrate_options:
+            audio_bitrate = "192"
+        audio_bitrate = st.selectbox("Битрейт MP3", options=bitrate_options, key="audio_bitrate")
+
+    save_settings(
+        {
+            "cookies_file": cookies_file,
+            "cookies_text": cookies_text,
+            "url": url,
+            "mode": mode,
+            "output_dir": output_dir,
+            "quality": st.session_state.get("quality", "720p"),
+            "audio_bitrate": st.session_state.get("audio_bitrate", "192"),
+            "video_format_options": st.session_state.get("video_format_options", []),
+            "video_format_selected": st.session_state.get("video_format_selected", ""),
+            "video_formats_url": st.session_state.get("video_formats_url", ""),
+        }
+    )
+
+    action_col1, action_col2 = st.columns(2)
+    with action_col1:
+        download_btn = st.button("⬇️ Скачать", type="primary", use_container_width=True)
+    with action_col2:
+        cancel_btn = st.button("⛔ Отменить", use_container_width=True)
+
+    if cancel_btn:
+        st.session_state["cancel_requested"] = True
+        st.warning("Запрошена отмена. Если загрузка уже идет, дождитесь ближайшего обновления прогресса.")
+
+    if not download_btn:
+        return
+
+    if not url.startswith(("http://", "https://")):
+        st.error("Введите корректный URL.")
+        return
+
+    if mode == "video" and not selected_format_selector:
+        st.error("Для видео сначала получите реальные форматы и выберите один из них.")
+        return
+
+    if cookies_file and not Path(cookies_file).exists():
+        st.error("Файл cookies не найден.")
+        return
+
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    logger = YdlLogger()
+    progress_placeholder = st.empty()
+    progress_text = st.empty()
+    progress_bar = st.progress(0)
+    progress_state = {"last_percent": -1.0, "last_update": 0.0, "phase": "Скачивание"}
+    st.session_state["cancel_requested"] = False
+
+    def set_progress_phase(phase: str) -> None:
+        progress_state["phase"] = phase
+        progress_text.info(f"{phase}...")
+
+    def progress_hook(data: dict) -> None:
+        if st.session_state.get("cancel_requested"):
+            raise DownloadCancelled("Cancelled by user")
+
+        status = data.get("status")
+        now = time.time()
+        if status == "downloading":
+            total = data.get("total_bytes") or data.get("total_bytes_estimate")
+            downloaded = data.get("downloaded_bytes", 0)
+            speed = data.get("speed")
+            eta = data.get("eta")
+            percent = (downloaded * 100.0 / total) if total else 0.0
+
+            # Throttle UI updates to reduce flicker/load
+            if (
+                percent - progress_state["last_percent"] >= 0.5
+                or now - progress_state["last_update"] >= 0.5
+            ):
+                progress_state["last_percent"] = percent
+                progress_state["last_update"] = now
+                progress_bar.progress(max(0, min(100, int(percent))))
+                speed_str = f"{format_bytes(speed)}/s" if speed else "?"
+                eta_str = f"{int(eta)}s" if eta is not None else "?"
+                progress_placeholder.caption(
+                    f"{progress_state['phase']}: {percent:.1f}% | "
+                    f"{format_bytes(downloaded)} / {format_bytes(total)} | "
+                    f"speed: {speed_str} | eta: {eta_str}"
+                )
+        elif status == "finished":
+            progress_bar.progress(100)
+            filename = Path(data.get("filename", "")).name
+            progress_state["phase"] = "Постобработка"
+            progress_placeholder.caption(f"{progress_state['phase']}: файл загружен: {filename}")
+        elif status == "error":
+            progress_placeholder.caption(f"{progress_state['phase']}: ошибка во время загрузки")
+
+    def postprocessor_hook(data: dict) -> None:
+        if st.session_state.get("cancel_requested"):
+            raise DownloadCancelled("Cancelled by user")
+        status = data.get("status")
+        pp_name = data.get("postprocessor", "postprocessing")
+        if status in ("started", "processing"):
+            progress_text.info(f"Постобработка: {pp_name}...")
+        elif status == "finished":
+            progress_text.info("Постобработка завершена.")
+
+    with st.spinner("Скачивание..."):
+        try:
+            set_progress_phase("Основная попытка")
+            ydl_opts = create_ydl_options(
+                output_dir=output_dir,
+                mode=mode,
+                quality=quality,
+                audio_bitrate=audio_bitrate,
+                cookies_file=cookies_file,
+                logger=logger,
+                selected_format_selector=selected_format_selector,
+                progress_hook=progress_hook,
+                postprocessor_hook=postprocessor_hook,
+            )
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([url])
+            st.success(f"Готово. Файл сохранен в: {output_dir}")
+        except Exception as exc:
+            error_text = str(exc)
+            retryable = (
+                "Requested format is not available" in error_text
+                or "Only images are available for download" in error_text
+                or "n challenge solving failed" in error_text
+            )
+            if retryable:
+                # Retry #1: choose closest available quality (video mode only)
+                if mode == "video" and quality != "best" and "Requested format is not available" in error_text:
+                    try:
+                        heights = get_available_video_heights(url, cookies_file)
+                        closest_quality = find_closest_quality(quality, heights)
+                        if closest_quality and closest_quality != quality:
+                            logger.warning(
+                                f"Requested quality {quality} is unavailable. Retrying with closest: {closest_quality}"
+                            )
+                            set_progress_phase(f"Повтор с ближайшим качеством {closest_quality}")
+                            progress_bar.progress(0)
+                            progress_state["last_percent"] = -1.0
+                            nearest_opts = create_ydl_options(
+                                output_dir=output_dir,
+                                mode=mode,
+                                quality=closest_quality,
+                                audio_bitrate=audio_bitrate,
+                                cookies_file=cookies_file,
+                                logger=logger,
+                                selected_format_selector=selected_format_selector,
+                                progress_hook=progress_hook,
+                                postprocessor_hook=postprocessor_hook,
+                            )
+                            with yt_dlp.YoutubeDL(nearest_opts) as ydl:
+                                ydl.download([url])
+                            st.success(f"Готово (ближайшее качество {closest_quality}). Файл сохранен в: {output_dir}")
+                            if logger.messages:
+                                st.subheader("Лог")
+                                st.code("\n".join(logger.messages[-300:]))
+                            return
+                    except Exception as nearest_exc:
+                        logger.warning(f"Closest-quality retry failed: {nearest_exc}")
+
+                logger.warning("Primary download failed. Retrying with relaxed fallback profile...")
+                try:
+                    set_progress_phase("Fallback попытка")
+                    progress_bar.progress(0)
+                    progress_state["last_percent"] = -1.0
+                    fallback_opts = create_ydl_options(
+                        output_dir=output_dir,
+                        mode=mode,
+                        quality=quality,
+                        audio_bitrate=audio_bitrate,
+                        cookies_file=cookies_file,
+                        logger=logger,
+                        selected_format_selector=selected_format_selector,
+                        relaxed=True,
+                        progress_hook=progress_hook,
+                        postprocessor_hook=postprocessor_hook,
+                    )
+                    with yt_dlp.YoutubeDL(fallback_opts) as ydl:
+                        ydl.download([url])
+                    st.success(f"Готово (fallback). Файл сохранен в: {output_dir}")
+                except DownloadCancelled:
+                    st.warning("Скачивание отменено пользователем.")
+                except Exception as fallback_exc:
+                    st.error(f"Ошибка скачивания: {fallback_exc}")
+                    if "n challenge solving failed" in str(fallback_exc):
+                        st.warning(
+                            "YouTube ограничил доступ к форматам. "
+                            "Проверьте актуальность cookies и наличие JS runtime (node/deno)."
+                        )
+            elif isinstance(exc, DownloadCancelled):
+                st.warning("Скачивание отменено пользователем.")
+            else:
+                st.error(f"Ошибка скачивания: {exc}")
+
+    if logger.messages:
+        st.subheader("Лог")
+        st.code("\n".join(logger.messages[-300:]))
+
+
+if __name__ == "__main__":
+    main()

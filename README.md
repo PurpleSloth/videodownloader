@@ -1,29 +1,45 @@
-# Video Downloader GUI
+# Video Downloader
 
-Простое desktop-приложение на Python для скачивания видео и аудио через `yt-dlp`.
+Простое веб-приложение на `Streamlit` для скачивания видео и аудио через `yt-dlp`.
 
 ## Требования
 
-- Python 3.10+
+- Python 3.14
 - `ffmpeg` (рекомендуется для склейки видео+аудио и конвертации в MP3)
+- `uv` (рекомендуется для управления окружением и запуском)
 
 ## Установка
 
 ```bash
-pip install -r requirements.txt
+uv venv
+uv pip install -r requirements.txt
 ```
 
 ## Запуск
 
 ```bash
-python youtube_downloader_gui.py
+uv run streamlit run streamlit_app.py
 ```
 
-## Сборка EXE (опционально)
+Или на Windows через скрипт:
 
-Используйте:
-
-```bash
-python build_exe.py
+```bat
+start_video_downloader.bat
 ```
+
+Для ярлыка на рабочем столе:
+- создайте ярлык на `start_video_downloader.bat`;
+- в свойствах ярлыка задайте иконку (`Сменить значок...`).
+
+## Cookies
+
+Cookies можно вставить в поле `Cookies text (Netscape)` и сохранить кнопкой.
+
+Для видео используется реальный список форматов:
+- вставьте URL;
+- нажмите `Получить реальные форматы`;
+- выберите нужный формат из списка и скачайте.
+
+Состояние всех полей сохраняется автоматически в `downloader_settings.json`
+и восстанавливается при следующем запуске приложения.
 

@@ -21,6 +21,16 @@ from yt_dlp.utils import DownloadCancelled
 DEFAULT_DOWNLOAD_DIR = str(Path.home() / "Downloads" / "YouTube")
 DEFAULT_COOKIES_FILE = str(Path("cookies.txt").resolve())
 SETTINGS_FILE = Path("downloader_settings.json")
+BROWSER_OPTIONS = ["(не использовать)", "chrome", "firefox", "edge", "brave", "opera", "chromium", "safari"]
+
+
+def detect_system_proxy() -> str:
+    """Return proxy URL from environment variables, if set."""
+    for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        val = os.getenv(var, "").strip()
+        if val:
+            return val
+    return ""
 
 
 class YdlLogger:
@@ -116,8 +126,14 @@ def build_video_format_selector(quality: str) -> str:
     )
 
 
-def get_available_video_heights(url: str, cookies_file: str) -> list[int]:
+def get_available_video_heights(
+    url: str,
+    cookies_file: str,
+    proxy: str = "",
+    cookies_from_browser: str = "",
+) -> list[int]:
     """Fetch available video heights for a URL."""
+    js_runtimes = detect_js_runtimes()
     info_opts: dict = {
         "quiet": True,
         "no_warnings": True,
@@ -125,18 +141,22 @@ def get_available_video_heights(url: str, cookies_file: str) -> list[int]:
         "skip_download": True,
         "ignore_no_formats_error": True,
         "socket_timeout": 30,
-        "remote_components": ["ejs:npm", "ejs:github"],
+        "remote_components": ["ejs:github"],
+        "extractor_args": {"youtube": {"player_client": ["web_creator", "tv", "web"]}},
     }
+    if js_runtimes and "node" in js_runtimes and "deno" not in js_runtimes:
+        info_opts["js_runtimes"] = js_runtimes
     if cookies_file:
         info_opts["cookiefile"] = cookies_file
-    js_runtimes = detect_js_runtimes()
-    if js_runtimes:
-        info_opts["js_runtimes"] = js_runtimes
+    if proxy:
+        info_opts["proxy"] = proxy
+    if cookies_from_browser:
+        info_opts["cookiesfrombrowser"] = (cookies_from_browser,)
 
     with yt_dlp.YoutubeDL(info_opts) as ydl:
         info = ydl.extract_info(url, download=False)
 
-    formats = info.get("formats") or []
+    formats = (info or {}).get("formats") or []
     heights = {
         int(fmt.get("height"))
         for fmt in formats
@@ -154,40 +174,96 @@ def find_closest_quality(requested_quality: str, available_heights: list[int]) -
     return f"{closest_height}p"
 
 
-def fetch_video_format_choices(url: str, cookies_file: str) -> tuple[list[dict], dict]:
+def _has_real_video_formats(formats: list[dict]) -> bool:
+    """Return True if the format list contains at least one real video stream."""
+    return any(
+        fmt.get("vcodec") not in (None, "none") for fmt in formats
+    )
+
+
+def fetch_video_format_choices(
+    url: str,
+    cookies_file: str,
+    proxy: str = "",
+    cookies_from_browser: str = "",
+) -> tuple[list[dict], dict]:
     """Return selectable real video format choices from yt-dlp metadata."""
     js_runtimes = detect_js_runtimes()
-    base_opts: dict = {
+    common_opts: dict = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
         "ignore_no_formats_error": True,
         "socket_timeout": 30,
-        "remote_components": ["ejs:npm", "ejs:github"],
+        # ejs:github — скачать EJS-скрипты с GitHub если yt-dlp-ejs не установлен
+        # ejs:npm работает только с deno/bun, не с node
+        "remote_components": ["ejs:github"],
     }
-    if cookies_file:
-        base_opts["cookiefile"] = cookies_file
     if js_runtimes:
-        base_opts["js_runtimes"] = js_runtimes
+        # Node нужно явно включать, deno включён по умолчанию
+        if "node" in js_runtimes and "deno" not in js_runtimes:
+            common_opts["js_runtimes"] = js_runtimes
+    if proxy:
+        common_opts["proxy"] = proxy
 
-    # Несколько профилей извлечения: у YouTube иногда часть клиентов отдает пустой список.
-    profiles = [
-        {},  # documented default behavior first
-        {"extractor_args": {"youtube": {"player_client": ["android", "ios", "tv", "web"]}}},
-        {"extractor_args": {"youtube": {"player_client": ["android", "ios", "mweb", "tv"]}}},
+    # Базовые опции с cookies (для web-клиентов)
+    base_with_cookies = dict(common_opts)
+    if cookies_file:
+        base_with_cookies["cookiefile"] = cookies_file
+    if cookies_from_browser:
+        base_with_cookies["cookiesfrombrowser"] = (cookies_from_browser,)
+
+    # Базовые опции без cookies (android/ios не поддерживают cookies — yt-dlp их пропускает)
+    base_no_cookies = dict(common_opts)
+
+    # Профили: "_nc": True = использовать base_no_cookies
+    profiles: list[dict] = [
+        {"extractor_args": {"youtube": {"player_client": ["web_creator", "tv", "web"]}}},
+        {"extractor_args": {"youtube": {"player_client": ["mweb", "web"]}}},
+        {"_nc": True, "extractor_args": {"youtube": {"player_client": ["android"]}}},
+        {"_nc": True, "extractor_args": {"youtube": {"player_client": ["ios"]}}},
+        {},  # default fallback (with cookies)
+        {"_nc": True},  # default fallback (without cookies)
     ]
 
     formats: list[dict] = []
     last_info: dict = {}
+    diag_lines: list[str] = []
     for profile in profiles:
-        info_opts = {**base_opts, **profile}
-        with yt_dlp.YoutubeDL(info_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-        last_info = info or {}
-        formats = last_info.get("formats") or []
-        if formats:
-            break
+        no_cookies = profile.pop("_nc", False)
+        base_opts = base_no_cookies if no_cookies else base_with_cookies
+        profile_clients = profile.get("extractor_args", {}).get("youtube", {}).get("player_client", ["default"])
+        cookies_tag = "(no-cookies)" if no_cookies else "(cookies)"
+        profile_label = "+".join(profile_clients) + cookies_tag
+        logger = YdlLogger()
+        try:
+            info_opts = {**base_opts, **profile, "logger": logger}
+            with yt_dlp.YoutubeDL(info_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            candidate_info = info or {}
+            candidate_formats = candidate_info.get("formats") or []
+            n_video = sum(1 for f in candidate_formats if f.get("vcodec") not in (None, "none"))
+            diag_lines.append(f"[{profile_label}] formats={len(candidate_formats)}, video={n_video}")
+            if logger.messages:
+                diag_lines.extend(f"  {m}" for m in logger.messages[-5:])
+            if _has_real_video_formats(candidate_formats):
+                last_info = candidate_info
+                formats = candidate_formats
+                break
+            if not last_info:
+                last_info = candidate_info
+        except Exception as exc:
+            err_str = str(exc)
+            diag_lines.append(f"[{profile_label}] ERROR: {err_str[:200]}")
+            if any(
+                marker in err_str
+                for marker in ("getaddrinfo", "Failed to resolve", "ConnectionRefused",
+                               "Network is unreachable", "timed out", "ConnectTimeoutError",
+                               "RemoteDisconnected", "SSLError")
+            ):
+                raise
+            continue
 
     choices: list[dict] = []
     seen_selectors: set[str] = set()
@@ -243,6 +319,8 @@ def fetch_video_format_choices(url: str, cookies_file: str) -> tuple[list[dict],
         "audio": audio_formats,
         "image_like": image_like,
         "title": last_info.get("title", ""),
+        "diag": diag_lines,
+        "ytdlp_version": yt_dlp.version.__version__,
     }
     return choices[:80], stats
 
@@ -256,6 +334,8 @@ def create_ydl_options(
     logger: YdlLogger,
     selected_format_selector: str | None = None,
     relaxed: bool = False,
+    proxy: str = "",
+    cookies_from_browser: str = "",
     progress_hook=None,
     postprocessor_hook=None,
 ):
@@ -267,7 +347,7 @@ def create_ydl_options(
         "socket_timeout": 30,
         "logger": logger,
         "merge_output_format": "mp4",
-        "remote_components": ["ejs:npm", "ejs:github"],
+        "remote_components": ["ejs:github"],
     }
 
     ffmpeg_location = detect_ffmpeg_location()
@@ -279,16 +359,22 @@ def create_ydl_options(
     if cookies_file:
         ydl_opts["cookiefile"] = cookies_file
 
+    if proxy:
+        ydl_opts["proxy"] = proxy
+
+    if cookies_from_browser:
+        ydl_opts["cookiesfrombrowser"] = (cookies_from_browser,)
+
     js_runtimes = detect_js_runtimes()
     if js_runtimes:
-        ydl_opts["js_runtimes"] = js_runtimes
-        logger.info(f"Using JS runtimes: {', '.join(js_runtimes.keys())}")
+        logger.info(f"JS runtime available: {', '.join(js_runtimes.keys())}")
+        if "node" in js_runtimes and "deno" not in js_runtimes:
+            ydl_opts["js_runtimes"] = js_runtimes
     else:
         logger.warning("No JS runtime found (node/deno/bun/qjs). YouTube may expose fewer formats.")
 
     if relaxed:
-        # Retry profile: request broader YouTube clients and use permissive format fallback
-        ydl_opts["extractor_args"] = {"youtube": {"player_client": ["android", "ios", "tv"]}}
+        ydl_opts["extractor_args"] = {"youtube": {"player_client": ["android", "ios", "tv", "web"]}}
 
     if mode == "audio":
         ydl_opts["format"] = "bestaudio/best"
@@ -380,6 +466,8 @@ def main() -> None:
         st.session_state["video_format_options"] = loaded.get("video_format_options", [])
         st.session_state["video_format_selected"] = loaded.get("video_format_selected", "")
         st.session_state["video_formats_url"] = loaded.get("video_formats_url", "")
+        st.session_state["proxy"] = loaded.get("proxy", detect_system_proxy())
+        st.session_state["cookies_from_browser"] = loaded.get("cookies_from_browser", BROWSER_OPTIONS[0])
         st.session_state["_settings_initialized"] = True
 
     st.set_page_config(page_title="YouTube Downloader", page_icon="🎬", layout="centered")
@@ -417,6 +505,23 @@ def main() -> None:
             'Установи плагин, открой его на странице с видео, нажми кнопку Copy и вставь куки в это поле. Ссылка на плагин: [Get cookies.txt LOCALLY](https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc)'
         )
 
+        browser_selected = st.selectbox(
+            "Cookies из браузера",
+            options=BROWSER_OPTIONS,
+            key="cookies_from_browser",
+            help="Извлечь cookies напрямую из установленного браузера (рекомендуется при проблемах с форматами). "
+                 "Браузер должен быть установлен и открыт с залогиненым YouTube.",
+        )
+        cookies_from_browser = "" if browser_selected == BROWSER_OPTIONS[0] else browser_selected
+
+        proxy = st.text_input(
+            "Proxy (опционально)",
+            key="proxy",
+            placeholder="http://127.0.0.1:7890",
+            help="HTTP/SOCKS proxy для yt-dlp. Автозаполняется из HTTPS_PROXY/HTTP_PROXY env-переменных. "
+                 "Нужен если браузер работает через VPN/proxy, а Python-процесс — нет.",
+        ).strip()
+
     effective_cookies_file = get_effective_cookies_file(cookies_file, cookies_text)
 
     quality = st.session_state.get("quality", "720p")
@@ -437,17 +542,40 @@ def main() -> None:
                     st.error("Сначала укажите корректный URL.")
                 else:
                     try:
-                        format_choices, format_stats = fetch_video_format_choices(url, effective_cookies_file)
+                        format_choices, format_stats = fetch_video_format_choices(
+                            url, effective_cookies_file, proxy, cookies_from_browser
+                        )
                         if not format_choices:
+                            js_runtimes = detect_js_runtimes()
+                            js_info = f"JS runtime: {', '.join(js_runtimes.keys())}" if js_runtimes else "JS runtime: не найден"
                             st.error(
-                                "Видео форматы не найдены. "
+                                f"Видео форматы не найдены. "
                                 f"(total={format_stats['total']}, video={format_stats['video']}, "
-                                f"audio={format_stats['audio']}, image_like={format_stats['image_like']})"
+                                f"audio={format_stats['audio']}, image_like={format_stats['image_like']})  \n"
+                                f"yt-dlp {format_stats.get('ytdlp_version', '?')} | {js_info}"
                             )
-                            st.info(
-                                "Обычно это YouTube challenge/cookies issue. "
-                                "Проверьте актуальность cookies и наличие JS runtime (node/deno)."
-                            )
+                            diag_text = "\n".join(format_stats.get("diag", []))
+                            ejs_failed = "Signature solving failed" in diag_text or "n challenge solving failed" in diag_text
+                            age_restricted = "age-restricted" in diag_text or "Sign in to confirm your age" in diag_text
+                            if ejs_failed:
+                                st.warning(
+                                    "**EJS challenge solver не установлен.**  \n"
+                                    "yt-dlp не может расшифровать подписи YouTube без пакета `yt-dlp-ejs`.  \n\n"
+                                    "Выполните в терминале:  \n"
+                                    "```\npip install -U \"yt-dlp[default]\"\n```\n"
+                                    "После установки перезапустите Streamlit и попробуйте снова.  \n\n"
+                                    "Если не помогло — установите Deno (рекомендуется вместо Node): "
+                                    "[deno.com](https://deno.com/)"
+                                )
+                            if age_restricted and not ejs_failed:
+                                st.warning(
+                                    "Видео с ограничением по возрасту. "
+                                    "Выберите браузер в поле **'Cookies из браузера'** (Chrome/Edge) — "
+                                    "тот, в котором вы залогинены в YouTube."
+                                )
+                            if format_stats.get("diag"):
+                                with st.expander("Диагностика (все профили)"):
+                                    st.code("\n".join(format_stats["diag"]))
                         st.session_state["video_format_options"] = format_choices
                         st.session_state["video_formats_url"] = url
                         if format_choices:
@@ -483,6 +611,8 @@ def main() -> None:
         {
             "cookies_file": cookies_file,
             "cookies_text": cookies_text,
+            "cookies_from_browser": st.session_state.get("cookies_from_browser", BROWSER_OPTIONS[0]),
+            "proxy": proxy,
             "url": url,
             "mode": mode,
             "output_dir": output_dir,
@@ -606,6 +736,8 @@ def main() -> None:
                 cookies_file=effective_cookies_file,
                 logger=logger,
                 selected_format_selector=selected_format_selector,
+                proxy=proxy,
+                cookies_from_browser=cookies_from_browser,
                 progress_hook=progress_hook,
                 postprocessor_hook=postprocessor_hook,
             )
@@ -623,7 +755,7 @@ def main() -> None:
                 # Retry #1: choose closest available quality (video mode only)
                 if mode == "video" and quality != "best" and "Requested format is not available" in error_text:
                     try:
-                        heights = get_available_video_heights(url, effective_cookies_file)
+                        heights = get_available_video_heights(url, effective_cookies_file, proxy, cookies_from_browser)
                         closest_quality = find_closest_quality(quality, heights)
                         if closest_quality and closest_quality != quality:
                             logger.warning(
@@ -640,6 +772,8 @@ def main() -> None:
                                 cookies_file=effective_cookies_file,
                                 logger=logger,
                                 selected_format_selector=selected_format_selector,
+                                proxy=proxy,
+                                cookies_from_browser=cookies_from_browser,
                                 progress_hook=progress_hook,
                                 postprocessor_hook=postprocessor_hook,
                             )
@@ -667,6 +801,8 @@ def main() -> None:
                         logger=logger,
                         selected_format_selector=selected_format_selector,
                         relaxed=True,
+                        proxy=proxy,
+                        cookies_from_browser=cookies_from_browser,
                         progress_hook=progress_hook,
                         postprocessor_hook=postprocessor_hook,
                     )

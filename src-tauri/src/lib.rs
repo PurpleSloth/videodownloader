@@ -135,6 +135,27 @@ fn format_size(value: f64) -> String {
     format!("{size:.1} {}", UNITS[unit])
 }
 
+fn friendly_error(raw_error: &str) -> String {
+    if raw_error.contains("Could not copy Chrome cookie database") {
+        return "Браузер сейчас блокирует базу cookies. Полностью закройте его, включая фоновые процессы, и повторите попытку. Либо выберите Firefox или укажите файл cookies.txt.".to_string();
+    }
+    if raw_error.contains("Sign in to confirm you're not a bot") {
+        return "YouTube требует авторизацию для этого видео или IP. Выберите cookies из браузера либо укажите свежий файл cookies.txt.".to_string();
+    }
+    if raw_error.contains("Failed to decrypt with DPAPI")
+        || raw_error.contains("failed to decrypt")
+    {
+        return "Windows не разрешила расшифровать cookies выбранного браузера. Используйте Firefox или экспортированный файл cookies.txt.".to_string();
+    }
+
+    let mut seen = HashSet::new();
+    raw_error
+        .lines()
+        .filter(|line| seen.insert(line.trim().to_string()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn parse_formats(info: &Value) -> Vec<FormatOption> {
     let mut rows: Vec<&Value> = info["formats"].as_array().map(|items| items.iter().collect()).unwrap_or_default();
     rows.sort_by(|a, b| {
@@ -195,7 +216,11 @@ async fn analyze_video(app: AppHandle, request: CommonRequest) -> Result<VideoIn
     let output = command.output().await.map_err(|error| format!("Не удалось запустить yt-dlp: {error}"))?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if error.is_empty() { "YouTube не вернул данные о видео.".to_string() } else { error });
+        return Err(if error.is_empty() {
+            "YouTube не вернул данные о видео.".to_string()
+        } else {
+            friendly_error(&error)
+        });
     }
     let info: Value = serde_json::from_slice(&output.stdout).map_err(|error| format!("Некорректный ответ yt-dlp: {error}"))?;
     Ok(VideoInfo {
@@ -241,12 +266,10 @@ async fn download_media(
 
     let stdout = child.stdout.take().ok_or("Не удалось прочитать прогресс")?;
     let stderr = child.stderr.take().ok_or("Не удалось прочитать журнал")?;
-    let app_for_errors = app.clone();
     let errors = tauri::async_runtime::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         let mut collected = Vec::new();
         while let Ok(Some(line)) = lines.next_line().await {
-            let _ = app_for_errors.emit("download-stage", line.clone());
             collected.push(line);
         }
         collected
@@ -274,7 +297,11 @@ async fn download_media(
         Ok(())
     } else {
         let message = error_lines.into_iter().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-        Err(if message.is_empty() { "Скачивание прервано.".to_string() } else { message })
+        Err(if message.is_empty() {
+            "Скачивание прервано.".to_string()
+        } else {
+            friendly_error(&message)
+        })
     }
 }
 

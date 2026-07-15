@@ -8,8 +8,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import tempfile
 import time
+from copy import deepcopy
 from pathlib import Path
 
 import streamlit as st
@@ -18,8 +20,15 @@ from dotenv import load_dotenv
 from yt_dlp.utils import DownloadCancelled
 
 
+def application_dir() -> Path:
+    """Return the directory where portable runtime files should live."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
 DEFAULT_DOWNLOAD_DIR = str(Path.home() / "Downloads" / "YouTube")
-DEFAULT_COOKIES_FILE = str(Path("cookies.txt").resolve())
+DEFAULT_COOKIES_FILE = str(application_dir() / "cookies.txt")
 SETTINGS_FILE = Path("downloader_settings.json")
 BROWSER_OPTIONS = ["(не использовать)", "chrome", "firefox", "edge", "brave", "opera", "chromium", "safari"]
 
@@ -56,6 +65,18 @@ class YdlLogger:
 
 def detect_ffmpeg_location() -> str | None:
     """Return ffmpeg location accepted by yt-dlp, if available."""
+    bundled_roots = []
+    bundle_dir = getattr(sys, "_MEIPASS", "")
+    if bundle_dir:
+        bundled_roots.append(Path(bundle_dir))
+    if getattr(sys, "frozen", False):
+        bundled_roots.append(Path(sys.executable).resolve().parent)
+
+    for root in bundled_roots:
+        bundled_candidate = root / "bin" / "ffmpeg.exe"
+        if bundled_candidate.is_file():
+            return str(bundled_candidate.parent)
+
     env_path = os.getenv("FFMPEG_PATH", "").strip()
     if env_path:
         env_candidate = Path(env_path)
@@ -96,6 +117,25 @@ def format_bytes(num_bytes: float | int | None) -> str:
 
 def detect_js_runtimes() -> dict | None:
     """Detect available JS runtimes for yt-dlp challenge solving."""
+    bundled_roots = []
+    bundle_dir = getattr(sys, "_MEIPASS", "")
+    if bundle_dir:
+        bundled_roots.append(Path(bundle_dir))
+    if getattr(sys, "frozen", False):
+        bundled_roots.append(Path(sys.executable).resolve().parent)
+    bundled_roots.append(Path(__file__).resolve().parent)
+
+    for root in bundled_roots:
+        for runtime, candidates in {
+            "node": ["node.exe", "node"],
+            "deno": ["deno.exe", "deno"],
+            "quickjs": ["qjs.exe", "qjs", "quickjs.exe", "quickjs"],
+        }.items():
+            for candidate in candidates:
+                runtime_path = root / "bin" / candidate
+                if runtime_path.is_file():
+                    return {runtime: {"path": str(runtime_path)}}
+
     runtime_bins = {
         "node": ["node", "node.exe"],
         "deno": ["deno", "deno.exe"],
@@ -144,7 +184,7 @@ def get_available_video_heights(
         "remote_components": ["ejs:github"],
         "extractor_args": {"youtube": {"player_client": ["web_creator", "tv", "web"]}},
     }
-    if js_runtimes and "node" in js_runtimes and "deno" not in js_runtimes:
+    if js_runtimes:
         info_opts["js_runtimes"] = js_runtimes
     if cookies_file:
         info_opts["cookiefile"] = cookies_file
@@ -201,9 +241,7 @@ def fetch_video_format_choices(
         "remote_components": ["ejs:github"],
     }
     if js_runtimes:
-        # Node нужно явно включать, deno включён по умолчанию
-        if "node" in js_runtimes and "deno" not in js_runtimes:
-            common_opts["js_runtimes"] = js_runtimes
+        common_opts["js_runtimes"] = js_runtimes
     if proxy:
         common_opts["proxy"] = proxy
 
@@ -228,17 +266,19 @@ def fetch_video_format_choices(
     ]
 
     formats: list[dict] = []
+    formats_profile: dict = {}
     last_info: dict = {}
     diag_lines: list[str] = []
     for profile in profiles:
-        no_cookies = profile.pop("_nc", False)
+        profile_options = deepcopy(profile)
+        no_cookies = profile_options.pop("_nc", False)
         base_opts = base_no_cookies if no_cookies else base_with_cookies
-        profile_clients = profile.get("extractor_args", {}).get("youtube", {}).get("player_client", ["default"])
+        profile_clients = profile_options.get("extractor_args", {}).get("youtube", {}).get("player_client", ["default"])
         cookies_tag = "(no-cookies)" if no_cookies else "(cookies)"
         profile_label = "+".join(profile_clients) + cookies_tag
         logger = YdlLogger()
         try:
-            info_opts = {**base_opts, **profile, "logger": logger}
+            info_opts = {**base_opts, **profile_options, "logger": logger}
             with yt_dlp.YoutubeDL(info_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
             candidate_info = info or {}
@@ -250,6 +290,7 @@ def fetch_video_format_choices(
             if _has_real_video_formats(candidate_formats):
                 last_info = candidate_info
                 formats = candidate_formats
+                formats_profile = {**deepcopy(profile_options), "_nc": no_cookies}
                 break
             if not last_info:
                 last_info = candidate_info
@@ -301,6 +342,7 @@ def fetch_video_format_choices(
                 "height": int(height) if height else 0,
                 "fps": int(fps) if fps else 0,
                 "has_audio": bool(acodec and acodec != "none"),
+                "profile_options": deepcopy(formats_profile),
             }
         )
 
@@ -333,6 +375,7 @@ def create_ydl_options(
     cookies_file: str,
     logger: YdlLogger,
     selected_format_selector: str | None = None,
+    selected_format_profile: dict | None = None,
     relaxed: bool = False,
     proxy: str = "",
     cookies_from_browser: str = "",
@@ -368,13 +411,20 @@ def create_ydl_options(
     js_runtimes = detect_js_runtimes()
     if js_runtimes:
         logger.info(f"JS runtime available: {', '.join(js_runtimes.keys())}")
-        if "node" in js_runtimes and "deno" not in js_runtimes:
-            ydl_opts["js_runtimes"] = js_runtimes
+        ydl_opts["js_runtimes"] = js_runtimes
     else:
         logger.warning("No JS runtime found (node/deno/bun/qjs). YouTube may expose fewer formats.")
 
     if relaxed:
         ydl_opts["extractor_args"] = {"youtube": {"player_client": ["android", "ios", "tv", "web"]}}
+
+    if selected_format_profile:
+        profile_options = deepcopy(selected_format_profile)
+        no_cookies = profile_options.pop("_nc", False)
+        ydl_opts.update(profile_options)
+        if no_cookies:
+            ydl_opts.pop("cookiefile", None)
+            ydl_opts.pop("cookiesfrombrowser", None)
 
     if mode == "audio":
         ydl_opts["format"] = "bestaudio/best"
@@ -450,9 +500,10 @@ def main() -> None:
 
     if "_settings_initialized" not in st.session_state:
         loaded = load_settings()
+        default_cookies_file = DEFAULT_COOKIES_FILE if Path(DEFAULT_COOKIES_FILE).is_file() else ""
         st.session_state["cookies_file"] = loaded.get(
             "cookies_file",
-            os.getenv("YTDLP_COOKIES_FILE", "").strip() or DEFAULT_COOKIES_FILE,
+            os.getenv("YTDLP_COOKIES_FILE", "").strip() or default_cookies_file,
         )
         st.session_state["cookies_text"] = loaded.get(
             "cookies_text",
@@ -486,9 +537,9 @@ def main() -> None:
 
     st.divider()
     with st.container():
-        st.subheader("Укажи куки для авторизации")
+        st.subheader("Cookies для видео, которые требует YouTube")
         cookies_file = st.text_input(
-            "Cookies file (опционально)",
+            "Cookies file (если требуется)",
             key="cookies_file",
             placeholder="C:\\path\\to\\cookies.txt",
             help="Путь к файлу cookies. Если файла нет, вставьте cookies ниже — они сохранятся при скачивании.",
@@ -527,6 +578,7 @@ def main() -> None:
     quality = st.session_state.get("quality", "720p")
     audio_bitrate = st.session_state.get("audio_bitrate", "192")
     selected_format_selector = ""
+    selected_format_profile: dict = {}
 
     st.divider()
     with st.container():
@@ -557,6 +609,7 @@ def main() -> None:
                             diag_text = "\n".join(format_stats.get("diag", []))
                             ejs_failed = "Signature solving failed" in diag_text or "n challenge solving failed" in diag_text
                             age_restricted = "age-restricted" in diag_text or "Sign in to confirm your age" in diag_text
+                            bot_check = "Sign in to confirm you" in diag_text and "not a bot" in diag_text
                             if ejs_failed:
                                 st.warning(
                                     "**EJS challenge solver не установлен.**  \n"
@@ -573,6 +626,17 @@ def main() -> None:
                                     "Выберите браузер в поле **'Cookies из браузера'** (Chrome/Edge) — "
                                     "тот, в котором вы залогинены в YouTube."
                                 )
+                            if bot_check:
+                                if effective_cookies_file or cookies_from_browser:
+                                    st.warning(
+                                        "YouTube отклонил переданные cookies. Экспортируйте свежий cookies.txt "
+                                        "из браузера с активным входом в YouTube или выберите браузер заново."
+                                    )
+                                else:
+                                    st.warning(
+                                        "Для этого видео или текущего IP YouTube требует авторизацию. "
+                                        "Добавьте свежий cookies.txt либо выберите браузер с активным входом."
+                                    )
                             if format_stats.get("diag"):
                                 with st.expander("Диагностика (все профили)"):
                                     st.code("\n".join(format_stats["diag"]))
@@ -598,6 +662,7 @@ def main() -> None:
                 )
                 selected_format = next((item for item in format_options if item["label"] == selected_label), None)
                 selected_format_selector = selected_format["selector"] if selected_format else ""
+                selected_format_profile = selected_format.get("profile_options", {}) if selected_format else {}
             else:
                 st.info("Нажмите 'Получить реальные форматы', затем выберите нужный.")
         else:
@@ -626,10 +691,7 @@ def main() -> None:
 
     url_ok = (url or "").strip().startswith(("http://", "https://"))
     format_ok = bool(selected_format_selector) if mode == "video" else True
-    has_cookies_file = bool((cookies_file or "").strip())
-    has_cookies_text = bool((cookies_text or "").strip())
-    cookies_ok = has_cookies_file or has_cookies_text
-    download_disabled = not url_ok or not format_ok or not cookies_ok
+    download_disabled = not url_ok or not format_ok
 
     action_col1, action_col2 = st.columns(2)
     with action_col1:
@@ -660,8 +722,10 @@ def main() -> None:
     # Cookies: если указан файл — используем его (файл должен существовать); если только текст — используем текст (временный файл)
     has_cookies_file = bool((cookies_file or "").strip())
     if has_cookies_file and not Path(cookies_file).exists():
-        st.error("Файл cookies не найден. Укажите путь к существующему файлу или вставьте cookies в формате Netscape в поле выше.")
-        return
+        st.warning(
+            "Файл cookies не найден. Приложение продолжит без него; при необходимости "
+            "укажите свежий cookies.txt или вставьте cookies в формате Netscape."
+        )
 
     # Empty or "." would use current dir and can cause PermissionError on Windows
     _out = (output_dir or "").strip()
@@ -736,6 +800,7 @@ def main() -> None:
                 cookies_file=effective_cookies_file,
                 logger=logger,
                 selected_format_selector=selected_format_selector,
+                selected_format_profile=selected_format_profile,
                 proxy=proxy,
                 cookies_from_browser=cookies_from_browser,
                 progress_hook=progress_hook,
@@ -772,6 +837,7 @@ def main() -> None:
                                 cookies_file=effective_cookies_file,
                                 logger=logger,
                                 selected_format_selector=selected_format_selector,
+                                selected_format_profile=selected_format_profile,
                                 proxy=proxy,
                                 cookies_from_browser=cookies_from_browser,
                                 progress_hook=progress_hook,
@@ -800,6 +866,7 @@ def main() -> None:
                         cookies_file=effective_cookies_file,
                         logger=logger,
                         selected_format_selector=selected_format_selector,
+                        selected_format_profile=selected_format_profile,
                         relaxed=True,
                         proxy=proxy,
                         cookies_from_browser=cookies_from_browser,

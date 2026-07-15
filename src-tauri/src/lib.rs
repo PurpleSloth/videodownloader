@@ -117,6 +117,10 @@ fn codec_present(value: Option<&Value>) -> bool {
     value.and_then(Value::as_str).is_some_and(|codec| codec != "none")
 }
 
+fn codec_unknown(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_str).is_none_or(str::is_empty)
+}
+
 fn number(value: Option<&Value>) -> f64 {
     value.and_then(Value::as_f64).unwrap_or(0.0)
 }
@@ -174,21 +178,42 @@ fn parse_formats(info: &Value) -> Vec<FormatOption> {
         if id.is_empty() {
             continue;
         }
-        let has_video = codec_present(item.get("vcodec"));
+        let height = number(item.get("height")) as u64;
+        let video_ext = item["video_ext"].as_str().unwrap_or("none");
+        let has_video = codec_present(item.get("vcodec")) || height > 0 || video_ext != "none";
         let has_audio = codec_present(item.get("acodec"));
+        // VK Video marks progressive MP4 streams as unknown/unknown even though
+        // they contain both H.264 video and AAC audio.
+        let unknown_combined = has_video
+            && codec_unknown(item.get("vcodec"))
+            && codec_unknown(item.get("acodec"));
         let ext = item["ext"].as_str().unwrap_or("?");
         let size = number(item.get("filesize")).max(number(item.get("filesize_approx")));
         if has_video {
-            let height = number(item.get("height")) as u64;
             let fps = number(item.get("fps")) as u64;
             let key = format!("v:{id}");
             if seen.insert(key) {
-                let selector = if has_audio { id.to_string() } else { format!("{id}+bestaudio/best") };
+                let selector = if has_audio || unknown_combined {
+                    id.to_string()
+                } else {
+                    format!("{id}+bestaudio/best")
+                };
+                let fps_label = if fps > 0 {
+                    format!(" · {fps} fps")
+                } else {
+                    String::new()
+                };
                 result.push(FormatOption {
                     id: id.to_string(),
                     selector,
                     kind: "video".to_string(),
-                    label: format!("{}p · {} fps · {} · {}", height.max(1), fps.max(1), ext.to_uppercase(), format_size(size)),
+                    label: format!(
+                        "{}p{} · {} · {}",
+                        height.max(1),
+                        fps_label,
+                        ext.to_uppercase(),
+                        format_size(size)
+                    ),
                 });
             }
         } else if has_audio {
@@ -217,7 +242,7 @@ async fn analyze_video(app: AppHandle, request: CommonRequest) -> Result<VideoIn
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if error.is_empty() {
-            "YouTube не вернул данные о видео.".to_string()
+            "Сервис не вернул данные о видео.".to_string()
         } else {
             friendly_error(&error)
         });
@@ -318,12 +343,29 @@ async fn cancel_download(state: State<'_, DownloadState>) -> Result<(), String> 
     Ok(())
 }
 
+#[tauri::command]
+async fn open_cookie_extension() -> Result<(), String> {
+    hidden_command("rundll32.exe")
+        .args([
+            "url.dll,FileProtocolHandler",
+            "https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc",
+        ])
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Не удалось открыть страницу расширения: {error}"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(DownloadState(Mutex::new(None)))
-        .invoke_handler(tauri::generate_handler![analyze_video, download_media, cancel_download])
+        .invoke_handler(tauri::generate_handler![
+            analyze_video,
+            download_media,
+            cancel_download,
+            open_cookie_extension
+        ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска Video Downloader");
 }

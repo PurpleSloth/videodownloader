@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { createIcons, FolderOpen, Link, Search, Download, X, Settings2 } from "lucide";
+import { createIcons, CircleHelp, ExternalLink, FolderOpen, Link, Search, Download, X, Settings2 } from "lucide";
 import "./styles.css";
 
 type MediaKind = "video" | "audio";
@@ -35,6 +35,9 @@ app.innerHTML = `
       <h1>Video Downloader</h1>
       <p id="statusText">Готов к работе</p>
     </div>
+    <button id="helpButton" class="icon-button topbar-action" title="Инструкция" aria-label="Открыть инструкцию">
+      <i data-lucide="circle-help"></i>
+    </button>
   </header>
 
   <section class="workspace">
@@ -42,7 +45,7 @@ app.innerHTML = `
     <div class="input-action">
       <div class="input-shell">
         <i data-lucide="link"></i>
-        <input id="urlInput" type="url" placeholder="https://www.youtube.com/watch?v=..." autocomplete="off" />
+        <input id="urlInput" type="url" placeholder="Ссылка YouTube, VK или VK Video" autocomplete="off" />
       </div>
       <button id="analyzeButton" class="button primary"><i data-lucide="search"></i><span>Получить форматы</span></button>
     </div>
@@ -79,7 +82,7 @@ app.innerHTML = `
       <summary><i data-lucide="settings-2"></i><span>Авторизация и сеть</span></summary>
       <div class="settings-grid">
         <label>
-          <span class="field-label">Авторизация YouTube</span>
+          <span class="field-label">Авторизация сайта</span>
           <select id="authSelect">
             <option value="none">Без авторизации</option>
             <option value="browser:chrome">Cookies из Chrome</option>
@@ -115,9 +118,43 @@ app.innerHTML = `
       <button id="downloadButton" class="button primary" disabled><i data-lucide="download"></i><span>Скачать</span></button>
     </footer>
   </section>
+
+  <dialog id="helpDialog" class="help-dialog">
+    <header class="dialog-header">
+      <h2>Как пользоваться</h2>
+      <button id="closeHelpButton" class="icon-button" title="Закрыть" aria-label="Закрыть инструкцию">
+        <i data-lucide="x"></i>
+      </button>
+    </header>
+    <div class="dialog-content">
+      <section>
+        <h3>Скачивание</h3>
+        <ol>
+          <li>Вставьте ссылку YouTube, VK или VK Video.</li>
+          <li>Нажмите «Получить форматы».</li>
+          <li>Выберите видео или аудио, формат и папку сохранения.</li>
+          <li>Нажмите «Скачать».</li>
+        </ol>
+      </section>
+      <section>
+        <h3>Если сайт требует вход</h3>
+        <ol>
+          <li>Войдите в нужный сайт через Chrome или Edge.</li>
+          <li>Установите расширение Get cookies.txt LOCALLY.</li>
+          <li>На странице сайта выберите формат Netscape и нажмите обычный Export.</li>
+          <li>В приложении выберите «Файл cookies.txt» и укажите полученный файл.</li>
+          <li>Повторно нажмите «Получить форматы».</li>
+        </ol>
+        <button id="openExtensionButton" class="button secondary help-link">
+          <i data-lucide="external-link"></i><span>Открыть страницу расширения</span>
+        </button>
+        <p class="dialog-note">Храните YouTube и VK cookies отдельными файлами. Не используйте Export All Cookies: он выгружает cookies остальных сайтов браузера.</p>
+      </section>
+    </div>
+  </dialog>
 `;
 
-createIcons({ icons: { FolderOpen, Link, Search, Download, X, Settings2 } });
+createIcons({ icons: { CircleHelp, ExternalLink, FolderOpen, Link, Search, Download, X, Settings2 } });
 
 const byId = <T extends HTMLElement>(id: string) => document.querySelector<T>(`#${id}`)!;
 const urlInput = byId<HTMLInputElement>("urlInput");
@@ -270,6 +307,16 @@ analyzeButton.addEventListener("click", analyze);
 urlInput.addEventListener("keydown", (event) => { if (event.key === "Enter") analyze(); });
 downloadButton.addEventListener("click", download);
 cancelButton.addEventListener("click", async () => { await invoke("cancel_download"); });
+
+const helpDialog = byId<HTMLDialogElement>("helpDialog");
+byId("helpButton").addEventListener("click", () => helpDialog.showModal());
+byId("closeHelpButton").addEventListener("click", () => helpDialog.close());
+byId("openExtensionButton").addEventListener("click", async () => {
+  await invoke("open_cookie_extension");
+});
+helpDialog.addEventListener("click", (event) => {
+  if (event.target === helpDialog) helpDialog.close();
+});
 
 listen<ProgressPayload>("download-progress", ({ payload }) => {
   const percent = Math.max(0, Math.min(100, payload.percent));

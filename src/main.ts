@@ -75,7 +75,7 @@ app.innerHTML = `
       <button id="folderButton" class="icon-button" title="Выбрать папку" aria-label="Выбрать папку"><i data-lucide="folder-open"></i></button>
     </div>
 
-    <details class="settings">
+    <details class="settings" open>
       <summary><i data-lucide="settings-2"></i><span>Авторизация и сеть</span></summary>
       <div class="settings-grid">
         <label>
@@ -84,6 +84,7 @@ app.innerHTML = `
             <option value="none">Без авторизации</option>
             <option value="browser:chrome">Cookies из Chrome</option>
             <option value="browser:edge">Cookies из Edge</option>
+            <option value="browser:firefox">Cookies из Firefox</option>
             <option value="file">Файл cookies.txt</option>
           </select>
         </label>

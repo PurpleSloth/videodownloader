@@ -4,7 +4,7 @@
 `yt-dlp`.
 
 Приложение получает реальные форматы для указанной ссылки, поддерживает
-анонимный режим, cookies из Chrome/Edge и импорт `cookies.txt`. Получателю
+анонимный режим, cookies из Chrome/Edge/Firefox и импорт `cookies.txt`. Получателю
 готового приложения не требуется устанавливать Python, Node.js, Deno или
 `ffmpeg`.
 
@@ -53,7 +53,7 @@ src-tauri\target\release\bundle\nsis
 
 Сначала приложение обращается к YouTube без авторизации. Если YouTube требует
 подтверждение пользователя, в разделе `Авторизация и сеть` можно выбрать
-cookies из Chrome/Edge либо указать файл `cookies.txt` в формате Netscape.
+cookies из Chrome/Edge/Firefox либо указать файл `cookies.txt` в формате Netscape.
 
 Cookies и пути сохранения остаются только на компьютере пользователя и не
 включаются в Git или установщик.

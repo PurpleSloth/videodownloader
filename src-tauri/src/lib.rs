@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -9,6 +10,13 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 struct DownloadState(Mutex<Option<u32>>);
+
+fn hidden_command(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(target_os = "windows")]
+    command.creation_flags(0x0800_0000);
+    command
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +91,8 @@ fn append_common_args(command: &mut Command, app: &AppHandle, request: &CommonRe
     command.args([
         "--no-playlist",
         "--no-color",
+        "--encoding",
+        "utf-8",
         "--js-runtimes",
         &format!("deno:{}", deno.display()),
         "--ffmpeg-location",
@@ -179,7 +189,7 @@ fn parse_formats(info: &Value) -> Vec<FormatOption> {
 #[tauri::command]
 async fn analyze_video(app: AppHandle, request: CommonRequest) -> Result<VideoInfo, String> {
     let ytdlp = binary_path(&app, "yt-dlp.exe")?;
-    let mut command = Command::new(ytdlp);
+    let mut command = hidden_command(ytdlp);
     append_common_args(&mut command, &app, &request)?;
     command.args(["--dump-single-json", "--skip-download", &request.url]);
     let output = command.output().await.map_err(|error| format!("Не удалось запустить yt-dlp: {error}"))?;
@@ -210,7 +220,7 @@ async fn download_media(
         proxy: request.proxy,
     };
     let ytdlp = binary_path(&app, "yt-dlp.exe")?;
-    let mut command = Command::new(ytdlp);
+    let mut command = hidden_command(ytdlp);
     append_common_args(&mut command, &app, &common)?;
     command.args([
         "--newline",
@@ -272,7 +282,7 @@ async fn download_media(
 async fn cancel_download(state: State<'_, DownloadState>) -> Result<(), String> {
     let pid = *state.0.lock().map_err(|_| "Ошибка состояния загрузки")?;
     if let Some(pid) = pid {
-        Command::new("taskkill")
+        hidden_command("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .output()
             .await

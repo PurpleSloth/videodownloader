@@ -9,9 +9,21 @@ __pycache__/
 # Distribution / packaging
 .Python
 build/
-develop-eggs/
 dist/
+frontend-dist/
 downloads/
+.build/
+release/
+vendor/ffmpeg/
+vendor/tauri-bin/
+node_modules/
+src-tauri/icons/*
+!src-tauri/icons/32x32.png
+!src-tauri/icons/128x128.png
+!src-tauri/icons/128x128@2x.png
+!src-tauri/icons/icon.ico
+src-tauri/gen/
+develop-eggs/
 eggs/
 .eggs/
 lib/
@@ -31,6 +43,8 @@ MANIFEST
 #  before PyInstaller builds the exe, so as to inject date/other infos into it.
 *.manifest
 *.spec
+!VideoDownloaderPortable.spec
+!AudioDownloaderMini.spec
 
 # Installer logs
 pip-log.txt
@@ -159,6 +173,11 @@ cython_debug/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 .idea/
 *.mp4
+*.m4a
+*.mp3
+*.webm
+*.part
+*.ytdl
 
 # streamlit
 secrets.toml

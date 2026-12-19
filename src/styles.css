@@ -100,6 +100,22 @@ input:focus, select:focus { border-color: #3c75a6; box-shadow: 0 0 0 2px rgba(60
 .media-summary h2 { margin: 0; font-size: 15px; line-height: 1.35; font-weight: 650; }
 .media-summary p { margin: 5px 0 0; color: #68737d; font-size: 12px; }
 
+.playlist-panel { margin-top: 18px; }
+.playlist-panel > header { display: flex; align-items: end; justify-content: space-between; gap: 16px; margin-bottom: 9px; }
+.playlist-panel .field-label { margin-bottom: 3px; }
+.playlist-panel p { margin: 0; color: #68737d; font-size: 12px; }
+.playlist-actions { display: flex; gap: 7px; }
+.small-button { height: 30px; padding: 0 10px; font-size: 12px; }
+.playlist-entries { max-height: 222px; overflow-y: auto; background: #fff; border: 1px solid #c5cdd3; border-radius: 5px; }
+.playlist-item { min-height: 52px; display: grid; grid-template-columns: 20px 32px minmax(0, 1fr); gap: 9px; align-items: center; padding: 7px 11px; border-bottom: 1px solid #e2e6e9; cursor: pointer; }
+.playlist-item:last-child { border-bottom: 0; }
+.playlist-item:hover { background: #f4f7f8; }
+.playlist-item input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: #2f6f9f; }
+.playlist-position { color: #78838d; font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
+.playlist-copy { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.playlist-copy strong { overflow: hidden; font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.playlist-copy small { color: #78838d; font-size: 11px; }
+
 .control-grid { display: grid; grid-template-columns: 260px 1fr; gap: 18px; margin: 22px 0; }
 .segmented { height: 40px; display: grid; grid-template-columns: 1fr 1fr; padding: 3px; background: #dce1e5; border-radius: 5px; }
 .segment { border: 0; border-radius: 3px; color: #59646e; background: transparent; font-size: 13px; font-weight: 600; }
@@ -114,6 +130,9 @@ input:focus, select:focus { border-color: #3c75a6; box-shadow: 0 0 0 2px rgba(60
 .compact { gap: 7px; }
 
 .progress-panel { margin-top: 20px; }
+.runtime-update { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; }
+.runtime-update span { color: #68737d; font-size: 12px; overflow-wrap: anywhere; }
+.runtime-update button { flex-shrink: 0; }
 .progress-copy { display: flex; justify-content: space-between; margin-bottom: 8px; font-size: 12px; }
 .progress-copy strong { font-variant-numeric: tabular-nums; }
 .progress-track { height: 7px; overflow: hidden; background: #d2d8dd; border-radius: 3px; }
@@ -161,4 +180,5 @@ input:focus, select:focus { border-color: #3c75a6; box-shadow: 0 0 0 2px rgba(60
   .folder-row { grid-template-columns: 1fr 40px !important; }
   .control-grid, .settings-grid { grid-template-columns: 1fr; }
   .settings-grid label:last-child { grid-column: auto; }
+  .playlist-panel > header { align-items: start; flex-direction: column; }
 }

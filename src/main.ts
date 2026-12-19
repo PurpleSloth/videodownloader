@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { createIcons, FolderOpen, Link, Search, Download, X, Settings2 } from "lucide";
+import { createIcons, CircleHelp, ExternalLink, FolderOpen, Link, Search, Download, X, Settings2 } from "lucide";
 import "./styles.css";
 
 type MediaKind = "video" | "audio";
@@ -18,12 +18,24 @@ interface VideoInfo {
   thumbnail: string | null;
   duration: number | null;
   formats: FormatOption[];
+  isPlaylist: boolean;
+  entries: PlaylistEntry[];
+}
+
+interface PlaylistEntry {
+  index: number;
+  id: string;
+  title: string;
+  thumbnail: string | null;
+  duration: number | null;
 }
 
 interface ProgressPayload {
   percent: number;
   speed: string;
   eta: string;
+  currentItem: number;
+  totalItems: number;
 }
 
 const app = document.querySelector<HTMLElement>("#app")!;
@@ -35,14 +47,17 @@ app.innerHTML = `
       <h1>Video Downloader</h1>
       <p id="statusText">Готов к работе</p>
     </div>
+    <button id="helpButton" class="icon-button topbar-action" title="Инструкция" aria-label="Открыть инструкцию">
+      <i data-lucide="circle-help"></i>
+    </button>
   </header>
 
   <section class="workspace">
-    <label class="field-label" for="urlInput">Ссылка на видео</label>
+    <label class="field-label" for="urlInput">Ссылка на видео или плейлист</label>
     <div class="input-action">
       <div class="input-shell">
         <i data-lucide="link"></i>
-        <input id="urlInput" type="url" placeholder="https://www.youtube.com/watch?v=..." autocomplete="off" />
+        <input id="urlInput" type="url" placeholder="Ссылка на видео или плейлист YouTube, VK, VK Video" autocomplete="off" />
       </div>
       <button id="analyzeButton" class="button primary"><i data-lucide="search"></i><span>Получить форматы</span></button>
     </div>
@@ -54,6 +69,20 @@ app.innerHTML = `
         <p id="videoMeta"></p>
       </div>
     </div>
+
+    <section id="playlistPanel" class="playlist-panel hidden">
+      <header>
+        <div>
+          <span class="field-label">Ролики плейлиста</span>
+          <p id="playlistSelection"></p>
+        </div>
+        <div class="playlist-actions">
+          <button id="selectAllButton" class="button secondary small-button">Выбрать все</button>
+          <button id="clearSelectionButton" class="button secondary small-button">Снять выбор</button>
+        </div>
+      </header>
+      <div id="playlistEntries" class="playlist-entries"></div>
+    </section>
 
     <div class="control-grid">
       <div>
@@ -79,7 +108,7 @@ app.innerHTML = `
       <summary><i data-lucide="settings-2"></i><span>Авторизация и сеть</span></summary>
       <div class="settings-grid">
         <label>
-          <span class="field-label">Авторизация YouTube</span>
+          <span class="field-label">Авторизация сайта</span>
           <select id="authSelect">
             <option value="none">Без авторизации</option>
             <option value="browser:chrome">Cookies из Chrome</option>
@@ -102,6 +131,11 @@ app.innerHTML = `
       </div>
     </details>
 
+    <div class="runtime-update">
+      <span id="ytdlpVersion" role="status" aria-live="polite">Проверяю версию yt-dlp…</span>
+      <button id="updateYtdlpButton" class="button secondary">Обновить yt-dlp</button>
+    </div>
+
     <div id="progressPanel" class="progress-panel hidden">
       <div class="progress-copy"><span id="progressLabel">Скачивание</span><strong id="progressPercent">0%</strong></div>
       <div class="progress-track"><div id="progressBar"></div></div>
@@ -115,9 +149,44 @@ app.innerHTML = `
       <button id="downloadButton" class="button primary" disabled><i data-lucide="download"></i><span>Скачать</span></button>
     </footer>
   </section>
+
+  <dialog id="helpDialog" class="help-dialog">
+    <header class="dialog-header">
+      <h2>Как пользоваться</h2>
+      <button id="closeHelpButton" class="icon-button" title="Закрыть" aria-label="Закрыть инструкцию">
+        <i data-lucide="x"></i>
+      </button>
+    </header>
+    <div class="dialog-content">
+      <section>
+        <h3>Скачивание</h3>
+        <ol>
+          <li>Вставьте ссылку на видео или плейлист YouTube, VK или VK Video.</li>
+          <li>Нажмите «Получить форматы».</li>
+          <li>Для плейлиста отметьте нужные ролики.</li>
+          <li>Выберите видео или аудио, формат и папку сохранения.</li>
+          <li>Нажмите «Скачать».</li>
+        </ol>
+      </section>
+      <section>
+        <h3>Если сайт требует вход</h3>
+        <ol>
+          <li>Войдите в нужный сайт через Chrome или Edge.</li>
+          <li>Установите расширение Get cookies.txt LOCALLY.</li>
+          <li>На странице сайта выберите формат Netscape и нажмите обычный Export.</li>
+          <li>В приложении выберите «Файл cookies.txt» и укажите полученный файл.</li>
+          <li>Повторно нажмите «Получить форматы».</li>
+        </ol>
+        <button id="openExtensionButton" class="button secondary help-link">
+          <i data-lucide="external-link"></i><span>Открыть страницу расширения</span>
+        </button>
+        <p class="dialog-note">Храните YouTube и VK cookies отдельными файлами. Не используйте Export All Cookies: он выгружает cookies остальных сайтов браузера.</p>
+      </section>
+    </div>
+  </dialog>
 `;
 
-createIcons({ icons: { FolderOpen, Link, Search, Download, X, Settings2 } });
+createIcons({ icons: { CircleHelp, ExternalLink, FolderOpen, Link, Search, Download, X, Settings2 } });
 
 const byId = <T extends HTMLElement>(id: string) => document.querySelector<T>(`#${id}`)!;
 const urlInput = byId<HTMLInputElement>("urlInput");
@@ -132,6 +201,8 @@ const cancelButton = byId<HTMLButtonElement>("cancelButton");
 
 let mediaKind: MediaKind = "video";
 let formats: FormatOption[] = [];
+let playlistEntries: PlaylistEntry[] = [];
+let isPlaylist = false;
 let busy = false;
 
 outputInput.value = localStorage.getItem("outputDir") || "";
@@ -159,12 +230,62 @@ function setBusy(value: boolean, status: string) {
   busy = value;
   byId("statusText").textContent = status;
   analyzeButton.disabled = value;
+  byId<HTMLButtonElement>("updateYtdlpButton").disabled = value;
   cancelButton.disabled = !value;
+  byId<HTMLButtonElement>("selectAllButton").disabled = value;
+  byId<HTMLButtonElement>("clearSelectionButton").disabled = value;
+  document.querySelectorAll<HTMLInputElement>(".playlist-item input").forEach((input) => {
+    input.disabled = value;
+  });
   updateDownloadState();
 }
 
+function selectedPlaylistItems() {
+  return Array.from(document.querySelectorAll<HTMLInputElement>(".playlist-item input:checked"))
+    .map((input) => Number(input.value));
+}
+
 function updateDownloadState() {
-  downloadButton.disabled = busy || !formatSelect.value || !outputInput.value.trim();
+  const hasSelection = !isPlaylist || selectedPlaylistItems().length > 0;
+  downloadButton.disabled = busy || !hasSelection || !formatSelect.value || !outputInput.value.trim();
+}
+
+function updatePlaylistSelection() {
+  const selected = selectedPlaylistItems().length;
+  byId("playlistSelection").textContent = `Выбрано ${selected} из ${playlistEntries.length}`;
+  updateDownloadState();
+}
+
+function renderPlaylistEntries() {
+  const container = byId("playlistEntries");
+  container.replaceChildren();
+  playlistEntries.forEach((entry) => {
+    const row = document.createElement("label");
+    row.className = "playlist-item";
+
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.value = String(entry.index);
+    checkbox.checked = true;
+    checkbox.addEventListener("change", updatePlaylistSelection);
+
+    const position = document.createElement("span");
+    position.className = "playlist-position";
+    position.textContent = String(entry.index);
+
+    const copy = document.createElement("span");
+    copy.className = "playlist-copy";
+    const title = document.createElement("strong");
+    title.textContent = entry.title;
+    const meta = document.createElement("small");
+    meta.textContent = formatDuration(entry.duration) || entry.id;
+    copy.append(title, meta);
+
+    row.append(checkbox, position, copy);
+    container.append(row);
+  });
+  byId("playlistPanel").classList.toggle("hidden", !isPlaylist);
+  updatePlaylistSelection();
 }
 
 function renderFormats() {
@@ -187,23 +308,39 @@ function formatDuration(seconds: number | null) {
 }
 
 async function analyze() {
+  if (busy) return;
   const url = urlInput.value.trim();
   if (!/^https?:\/\//i.test(url)) {
     setMessage("Введите корректную ссылку на видео.");
     return;
   }
   setMessage();
-  setBusy(true, "Получаю данные о видео...");
+  formats = [];
+  playlistEntries = [];
+  isPlaylist = false;
+  byId("mediaSummary").classList.add("hidden");
+  byId("playlistPanel").classList.add("hidden");
+  renderFormats();
+  setBusy(true, "Получаю данные...");
   try {
     const info = await invoke<VideoInfo>("analyze_video", { request: { url, ...authPayload() } });
     formats = info.formats;
+    playlistEntries = info.entries;
+    isPlaylist = info.isPlaylist;
     byId("videoTitle").textContent = info.title;
-    byId("videoMeta").textContent = `${formatDuration(info.duration)} · ${formats.length} форматов`;
+    byId("videoMeta").textContent = isPlaylist
+      ? `${playlistEntries.length} роликов · ${formats.length} вариантов качества`
+      : `${formatDuration(info.duration)} · ${formats.length} форматов`;
     const thumbnail = byId<HTMLImageElement>("thumbnail");
-    if (info.thumbnail) thumbnail.src = info.thumbnail;
+    if (info.thumbnail) {
+      thumbnail.src = info.thumbnail;
+    } else {
+      thumbnail.removeAttribute("src");
+    }
     byId("mediaSummary").classList.remove("hidden");
+    renderPlaylistEntries();
     renderFormats();
-    setBusy(false, "Форматы получены");
+    setBusy(false, isPlaylist ? "Плейлист получен" : "Форматы получены");
   } catch (error) {
     setMessage(String(error));
     setBusy(false, "Не удалось получить форматы");
@@ -211,6 +348,7 @@ async function analyze() {
 }
 
 async function download() {
+  if (busy) return;
   const selected = formats.find((item) => item.selector === formatSelect.value && item.kind === mediaKind);
   if (!selected) return;
   localStorage.setItem("outputDir", outputInput.value.trim());
@@ -223,15 +361,18 @@ async function download() {
   byId("progressPercent").textContent = "0%";
   setBusy(true, "Скачивание...");
   try {
+    const playlistItems = isPlaylist ? selectedPlaylistItems() : [];
     await invoke("download_media", {
       request: {
         url: urlInput.value.trim(),
         selector: selected.selector,
         outputDir: outputInput.value.trim(),
+        isPlaylist,
+        playlistItems,
         ...authPayload(),
       },
     });
-    setMessage("Файл успешно сохранён.", "success");
+    setMessage(isPlaylist ? "Выбранные ролики успешно сохранены." : "Файл успешно сохранён.", "success");
     setBusy(false, "Готово");
   } catch (error) {
     setMessage(String(error));
@@ -264,6 +405,19 @@ byId("cookiesButton").addEventListener("click", async () => {
   if (typeof selected === "string") cookiesInput.value = selected;
 });
 
+byId("selectAllButton").addEventListener("click", () => {
+  document.querySelectorAll<HTMLInputElement>(".playlist-item input").forEach((input) => {
+    input.checked = true;
+  });
+  updatePlaylistSelection();
+});
+byId("clearSelectionButton").addEventListener("click", () => {
+  document.querySelectorAll<HTMLInputElement>(".playlist-item input").forEach((input) => {
+    input.checked = false;
+  });
+  updatePlaylistSelection();
+});
+
 outputInput.addEventListener("input", updateDownloadState);
 formatSelect.addEventListener("change", updateDownloadState);
 analyzeButton.addEventListener("click", analyze);
@@ -271,11 +425,52 @@ urlInput.addEventListener("keydown", (event) => { if (event.key === "Enter") ana
 downloadButton.addEventListener("click", download);
 cancelButton.addEventListener("click", async () => { await invoke("cancel_download"); });
 
+async function refreshYtdlpVersion() {
+  try {
+    const version = await invoke<string>("get_ytdlp_version");
+    byId("ytdlpVersion").textContent = `yt-dlp ${version}`;
+  } catch (error) {
+    byId("ytdlpVersion").textContent = `Версия yt-dlp недоступна: ${String(error)}`;
+  }
+}
+
+byId("updateYtdlpButton").addEventListener("click", async () => {
+  if (busy) return;
+  setMessage();
+  setBusy(true, "Проверяю обновление yt-dlp…");
+  cancelButton.disabled = true;
+  byId("ytdlpVersion").textContent = "Проверка и загрузка обновления…";
+  try {
+    const result = await invoke<string>("update_ytdlp", { proxy: proxyInput.value.trim() });
+    setMessage(result, "success");
+  } catch (error) {
+    setMessage(String(error));
+  } finally {
+    await refreshYtdlpVersion();
+    setBusy(false, "Готов к работе");
+  }
+});
+
+void refreshYtdlpVersion();
+
+const helpDialog = byId<HTMLDialogElement>("helpDialog");
+byId("helpButton").addEventListener("click", () => helpDialog.showModal());
+byId("closeHelpButton").addEventListener("click", () => helpDialog.close());
+byId("openExtensionButton").addEventListener("click", async () => {
+  await invoke("open_cookie_extension");
+});
+helpDialog.addEventListener("click", (event) => {
+  if (event.target === helpDialog) helpDialog.close();
+});
+
 listen<ProgressPayload>("download-progress", ({ payload }) => {
   const percent = Math.max(0, Math.min(100, payload.percent));
   byId("progressBar").style.width = `${percent}%`;
   byId("progressPercent").textContent = `${percent.toFixed(1)}%`;
   byId("progressMeta").textContent = [payload.speed, payload.eta && `осталось ${payload.eta}`].filter(Boolean).join(" · ");
+  byId("progressLabel").textContent = payload.totalItems > 1
+    ? `Скачивание: ролик ${payload.currentItem} из ${payload.totalItems}`
+    : "Скачивание";
 });
 
 listen<string>("download-stage", ({ payload }) => {

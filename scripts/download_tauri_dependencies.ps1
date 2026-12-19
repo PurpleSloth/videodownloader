@@ -30,6 +30,13 @@ Download-File `
     -Url "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" `
     -Destination $ytDlpPath
 
+Write-Host "Checking yt-dlp updates"
+& $ytDlpPath --update
+if ($LASTEXITCODE -ne 0) {
+    throw "yt-dlp update check failed"
+}
+Write-Host "Bundled yt-dlp version: $(& $ytDlpPath --version)"
+
 $denoArchive = Join-Path $downloadDir "deno-x86_64-pc-windows-msvc.zip"
 Download-File `
     -Url "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip" `

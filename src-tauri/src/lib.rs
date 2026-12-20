@@ -682,9 +682,45 @@ async fn open_cookie_extension() -> Result<(), String> {
         .map_err(|error| format!("Не удалось открыть страницу расширения: {error}"))
 }
 
+#[tauri::command]
+async fn app_update(
+    app: AppHandle,
+    install_version: Option<String>,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_updater::UpdaterExt;
+
+    let operations = app.state::<OperationState>();
+    let _guard = operations
+        .0
+        .try_lock()
+        .map_err(|_| "Дождитесь завершения текущей операции.")?;
+    let updater = app
+        .updater_builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let Some(update) = updater.check().await.map_err(|error| {
+        format!("Не удалось проверить обновления приложения. Проверьте доступ к GitHub. {error}")
+    })?
+    else {
+        return Ok(None);
+    };
+    if let Some(expected) = install_version {
+        if expected != update.version {
+            return Err("Версия изменилась. Проверьте обновления ещё раз.".into());
+        }
+        update
+            .download_and_install(|_, _| {}, || {})
+            .await
+            .map_err(|error| format!("Не удалось установить обновление. {error}"))?;
+    }
+    Ok(Some(update.version))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .manage(DownloadState(Mutex::new(None)))
         .manage(OperationState(tokio::sync::Mutex::new(())))
@@ -694,6 +730,7 @@ pub fn run() {
             cancel_download,
             get_ytdlp_version,
             update_ytdlp,
+            app_update,
             open_cookie_extension
         ])
         .run(tauri::generate_context!())

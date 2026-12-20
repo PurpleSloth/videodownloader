@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { createIcons, CircleHelp, ExternalLink, FolderOpen, Link, Search, Download, X, Settings2 } from "lucide";
@@ -132,6 +133,10 @@ app.innerHTML = `
     </details>
 
     <div class="runtime-update">
+      <span id="appVersion" role="status">Video Downloader</span>
+      <button id="appUpdateButton" class="button secondary">Проверить обновления приложения</button>
+    </div>
+    <div class="runtime-update">
       <span id="ytdlpVersion" role="status" aria-live="polite">Проверяю версию yt-dlp…</span>
       <button id="updateYtdlpButton" class="button secondary">Обновить yt-dlp</button>
     </div>
@@ -150,6 +155,16 @@ app.innerHTML = `
     </footer>
   </section>
 
+  <dialog id="updateDialog" class="help-dialog" aria-labelledby="updateTitle">
+    <form method="dialog" class="dialog-content">
+      <h3 id="updateTitle"></h3>
+      <p>После загрузки и проверки подписи приложение закроется для установки.</p>
+      <div class="actions">
+        <button class="button secondary" value="later">Позже</button>
+        <button class="button primary" value="install">Установить</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="helpDialog" class="help-dialog">
     <header class="dialog-header">
       <h2>Как пользоваться</h2>
@@ -230,6 +245,7 @@ function setBusy(value: boolean, status: string) {
   busy = value;
   byId("statusText").textContent = status;
   analyzeButton.disabled = value;
+  appUpdateButton.disabled = value;
   byId<HTMLButtonElement>("updateYtdlpButton").disabled = value;
   cancelButton.disabled = !value;
   byId<HTMLButtonElement>("selectAllButton").disabled = value;
@@ -451,6 +467,44 @@ byId("updateYtdlpButton").addEventListener("click", async () => {
   }
 });
 
+const appUpdateButton = byId<HTMLButtonElement>("appUpdateButton");
+const updateDialog = byId<HTMLDialogElement>("updateDialog");
+const appStatus = byId("appVersion");
+let appVersion = "Video Downloader";
+let availableVersion = "";
+
+async function checkApplication(installVersion: string | null = null) {
+  if (busy) return;
+  setBusy(true, installVersion ? "Загрузка обновления…" : "Проверка обновлений…");
+  cancelButton.disabled = true;
+  appStatus.textContent = installVersion ? "Загрузка и проверка подписи…" : "Проверяю обновления…";
+  try {
+    const version = await invoke<string | null>("app_update", { installVersion });
+    if (!version) {
+      appStatus.textContent = `${appVersion} · актуальная версия`;
+    } else if (installVersion) {
+      appStatus.textContent = "Установщик запущен";
+    } else {
+      availableVersion = version;
+      appStatus.textContent = `${appVersion} · доступна ${version}`;
+      byId("updateTitle").textContent = `Установить Video Downloader ${version}?`;
+      updateDialog.returnValue = "";
+      updateDialog.showModal();
+    }
+  } catch (error) {
+    appStatus.textContent = `${appVersion} · ${String(error)}`;
+  } finally {
+    setBusy(false, "Готов к работе");
+  }
+}
+appUpdateButton.addEventListener("click", () => checkApplication());
+updateDialog.addEventListener("close", () => {
+  if (updateDialog.returnValue === "install") void checkApplication(availableVersion);
+});
+void getVersion().then(version => {
+  appVersion += " " + version;
+  if (!busy) appStatus.textContent = appVersion;
+});
 void refreshYtdlpVersion();
 
 const helpDialog = byId<HTMLDialogElement>("helpDialog");

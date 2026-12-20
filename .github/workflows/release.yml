@@ -35,6 +35,15 @@ jobs:
       - name: Собрать установщик
         run: npm run tauri build
 
+      - name: Подписать установщик и подготовить обновление Windows x64
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          if (!$env:TAURI_SIGNING_PRIVATE_KEY) { throw 'Missing signing key' }
+          $env:TAURI_SIGNING_PRIVATE_KEY = $env:TAURI_SIGNING_PRIVATE_KEY.Trim()
+          ./scripts/prepare_release.ps1 -Tag $env:GITHUB_REF_NAME
+
       - name: Опубликовать GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -42,11 +51,16 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           body: |
-            Нативное Windows-приложение для скачивания видео и аудио.
+            Скачайте VideoDownloader-Tauri-Setup.exe для Windows x64.
+            Начиная с 1.3.0 новые версии можно устанавливать кнопкой
+            «Проверить обновления приложения». Файл latest.json нужен программе.
 
             В установщик включены yt-dlp, Deno и ffmpeg. Python и Node.js
             пользователю устанавливать не требуется.
 
             Если YouTube требует подтверждение пользователя, экспортируйте
             cookies.txt по инструкции в README_COOKIES.txt.
-          files: src-tauri/target/release/bundle/nsis/*.exe
+          fail_on_unmatched_files: true
+          files: |
+            release/VideoDownloader-Tauri-Setup.exe
+            release/latest.json
